@@ -17,10 +17,16 @@ logger = logging.getLogger(__name__)
 # --- Configuration (set these as environment variables on Render) ----------
 DATABASE_URL = os.environ.get("DATABASE_URL")
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
-# Comma-separated Telegram user IDs allowed to use the bot, e.g. "123456789,987654321"
+# Comma-separated Telegram user IDs allowed to use the bot, e.g. "123456789"
 ALLOWED_USER_IDS = {
     int(x) for x in os.environ.get("ALLOWED_USER_IDS", "").split(",") if x.strip()
 }
+# Secret string that Telegram sends with every webhook call (letters, digits, _ and - only)
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET")
+# Public address of the service. Render sets RENDER_EXTERNAL_URL automatically.
+BASE_URL = os.environ.get("WEBHOOK_BASE_URL") or os.environ.get("RENDER_EXTERNAL_URL")
+# Render tells the service which port to listen on
+PORT = int(os.environ.get("PORT", "10000"))
 
 # Which units make sense for which metric
 VALID_UNITS = {
@@ -29,7 +35,6 @@ VALID_UNITS = {
 }
 
 # Matches: "<name> <height|weight> <number> <unit>"
-# Examples: "maya weight 18 kg", "Anna Maria height 105,5 cm"
 LOG_PATTERN = re.compile(
     r"^(?P<name>.+?)\s+(?P<metric>height|weight)\s+"
     r"(?P<value>\d+(?:[.,]\d+)?)\s*(?P<unit>cm|in|kg|lbs)$",
@@ -119,10 +124,12 @@ async def log_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # --- Entry point -----------------------------------------------------------
 def main():
-    if not all([DATABASE_URL, TELEGRAM_BOT_TOKEN]) or not ALLOWED_USER_IDS:
+    required = [DATABASE_URL, TELEGRAM_BOT_TOKEN, WEBHOOK_SECRET, BASE_URL]
+    if not all(required) or not ALLOWED_USER_IDS:
         logger.critical(
             "Missing environment variables (DATABASE_URL, TELEGRAM_BOT_TOKEN, "
-            "ALLOWED_USER_IDS). Shutting down."
+            "ALLOWED_USER_IDS, WEBHOOK_SECRET, and WEBHOOK_BASE_URL or "
+            "RENDER_EXTERNAL_URL). Shutting down."
         )
         return
 
@@ -130,8 +137,15 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("log", log_command))
 
-    logger.info("Polling Telegram...")
-    app.run_polling()
+    base_url = BASE_URL.rstrip("/")
+    logger.info("Starting webhook on port %s, public URL %s", PORT, base_url)
+    app.run_webhook(
+        listen="0.0.0.0",
+        port=PORT,
+        url_path="telegram",
+        webhook_url=f"{base_url}/telegram",
+        secret_token=WEBHOOK_SECRET,
+    )
 
 
 if __name__ == "__main__":
