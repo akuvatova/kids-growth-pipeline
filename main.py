@@ -13,6 +13,7 @@ logging.basicConfig(
     level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # --- Configuration (set these as environment variables on Render) ----------
 DATABASE_URL = os.environ.get("DATABASE_URL")
