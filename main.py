@@ -1,108 +1,138 @@
 import os
-import json
+import re
+import asyncio
 import logging
-from datetime import datetime
-from openai import OpenAI
+
 import psycopg2
 from telegram import Update
-from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
+from telegram.ext import Application, CommandHandler, ContextTypes
 
-# Setup enterprise-grade logging
+# --- Logging ---------------------------------------------------------------
 logging.basicConfig(
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', 
-    level=logging.INFO
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
 
-# Load variables securely from Render Environment configuration
+# --- Configuration (set these as environment variables on Render) ----------
 DATABASE_URL = os.environ.get("DATABASE_URL")
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
-OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
+# Comma-separated Telegram user IDs allowed to use the bot, e.g. "123456789,987654321"
+ALLOWED_USER_IDS = {
+    int(x) for x in os.environ.get("ALLOWED_USER_IDS", "").split(",") if x.strip()
+}
 
-def log_child_parameter(child_name: str, metric_type: str, value: float, unit: str) -> str:
-    """Inserts processed, structured metric logs directly into the Supabase Postgres DB."""
+# Which units make sense for which metric
+VALID_UNITS = {
+    "height": {"cm", "in"},
+    "weight": {"kg", "lbs"},
+}
+
+# Matches: "<name> <height|weight> <number> <unit>"
+# Examples: "maya weight 18 kg", "Anna Maria height 105,5 cm"
+LOG_PATTERN = re.compile(
+    r"^(?P<name>.+?)\s+(?P<metric>height|weight)\s+"
+    r"(?P<value>\d+(?:[.,]\d+)?)\s*(?P<unit>cm|in|kg|lbs)$",
+    re.IGNORECASE,
+)
+
+USAGE = (
+    "Usage: /log <name> <height|weight> <value> <unit>\n\n"
+    "Examples:\n"
+    "/log maya weight 18 kg\n"
+    "/log maya height 105 cm\n\n"
+    "Units: cm or in for height, kg or lbs for weight."
+)
+
+
+# --- Database --------------------------------------------------------------
+def save_measurement(name: str, metric: str, value: float, unit: str) -> str:
+    """Insert one measurement into Postgres (runs in a worker thread)."""
+    conn = None
     try:
         conn = psycopg2.connect(DATABASE_URL)
-        cursor = conn.cursor()
-        
-        query = """
-            INSERT INTO growth_logs (child_name, metric_type, numerical_value, measurement_unit)
-            VALUES (%s, %s, %s, %s);
-        """
-        cursor.execute(query, (child_name.strip().capitalize(), metric_type, value, unit))
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO growth_logs (child_name, metric_type, numerical_value, measurement_unit)
+                VALUES (%s, %s, %s, %s);
+                """,
+                (name, metric, value, unit),
+            )
         conn.commit()
-        
-        cursor.close()
-        conn.close()
-        return f"Successfully piped {metric_type} ({value} {unit}) for {child_name} into Supabase Postgres."
+        return f"✅ Saved {metric}: {value:g} {unit} for {name}."
     except Exception as e:
-        logger.error(f"Database write operation failed: {e}")
-        return "Error committing metric record to the data warehouse."
+        logger.error("Database write failed: %s", e)
+        if conn:
+            conn.rollback()
+        return "❌ Error saving the record to the database."
+    finally:
+        if conn:
+            conn.close()
 
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_text = update.message.text
-    client = OpenAI(api_key=OPENAI_API_KEY)
-    
-    # LLM Intelligent Tool Ingestion Schema
-    tools = [{
-        "type": "function",
-        "function": {
-            "name": "log_child_parameter",
-            "description": "Parses unstructured pediatric growth parameters into clean schema structures.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "child_name": {"type": "string", "description": "The target child name."},
-                    "metric_type": {"type": "string", "enum": ["height", "weight"]},
-                    "value": {"type": "number", "description": "The exact quantitative measurement."},
-                    "unit": {"type": "string", "enum": ["cm", "in", "kg", "lbs"]}
-                },
-                "required": ["child_name", "metric_type", "value", "unit"]
-            }
-        }
-    }]
 
-    # Compute execution layer processing unstructured data into JSON
-    response = client.chat.completions.create(
-        model="gpt-4o-mini",
-        messages=[
-            {"role": "system", "content": "You are a professional Data Pipeline Parsing Agent. Map entities out of user text into structural parameters. Do not guess units; prompt for clarification if missing."},
-            {"role": "user", "content": user_text}
-        ],
-        tools=tools,
-        tool_choice="auto"
-    )
+# --- Telegram handlers -----------------------------------------------------
+def is_allowed(update: Update) -> bool:
+    user = update.effective_user
+    return user is not None and user.id in ALLOWED_USER_IDS
 
-    response_message = response.choices[0].message
-
-    if response_message.tool_calls:
-        for tool_call in response_message.tool_calls:
-            if tool_call.function.name == "log_child_parameter":
-                args = json.loads(tool_call.function.arguments)
-                result = log_child_parameter(
-                    child_name=args.get("child_name"),
-                    metric_type=args.get("metric_type"),
-                    value=args.get("value"),
-                    unit=args.get("unit")
-                )
-                await update.message.reply_text(f"📊 Pipeline Status: {result}")
-    else:
-        await update.message.reply_text(f"🤖 {response_message.content}")
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("📶 Ingestion pipeline active. Input metrics natively (e.g., 'Maya is 18kg today').")
+    if not is_allowed(update):
+        return
+    await update.message.reply_text(f"Bot is active.\n\n{USAGE}")
 
+
+async def log_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_allowed(update):
+        logger.warning(
+            "Blocked message from user id %s",
+            update.effective_user.id if update.effective_user else None,
+        )
+        return
+
+    text = " ".join(context.args).strip()
+    match = LOG_PATTERN.match(text)
+    if not match:
+        await update.message.reply_text(f"I couldn't read that.\n\n{USAGE}")
+        return
+
+    name = match.group("name").strip().title()
+    metric = match.group("metric").lower()
+    unit = match.group("unit").lower()
+    value = float(match.group("value").replace(",", "."))
+
+    if unit not in VALID_UNITS[metric]:
+        await update.message.reply_text(
+            f"Unit '{unit}' doesn't match {metric}. "
+            f"Use: {', '.join(sorted(VALID_UNITS[metric]))}."
+        )
+        return
+    if value <= 0:
+        await update.message.reply_text("The value must be greater than 0.")
+        return
+
+    # Run the blocking DB call in a thread so the bot stays responsive
+    result = await asyncio.to_thread(save_measurement, name, metric, value, unit)
+    await update.message.reply_text(result)
+
+
+# --- Entry point -----------------------------------------------------------
 def main():
-    if not all([DATABASE_URL, TELEGRAM_BOT_TOKEN, OPENAI_API_KEY]):
-        logger.critical("Missing critical Environment Variables. Pipeline shutting down.")
+    if not all([DATABASE_URL, TELEGRAM_BOT_TOKEN]) or not ALLOWED_USER_IDS:
+        logger.critical(
+            "Missing environment variables (DATABASE_URL, TELEGRAM_BOT_TOKEN, "
+            "ALLOWED_USER_IDS). Shutting down."
+        )
         return
 
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_command))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
-    
-    logger.info("Polling Telegram gateway server...")
+    app.add_handler(CommandHandler("log", log_command))
+
+    logger.info("Polling Telegram...")
     app.run_polling()
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()
