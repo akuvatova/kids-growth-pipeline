@@ -73,7 +73,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         tool_choice="auto"
     )
 
-    response_message = response.choices.message
+    response_message = response.choices[0].message
 
     if response_message.tool_calls:
         for tool_call in response_message.tool_calls:
